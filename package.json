@@ -1,0 +1,22 @@
+{
+  "name": "@k9o-ext/confluence",
+  "version": "1.0.2",
+  "description": "Confluence for K9O Extensions: records page, comment and space webhook events in project tables and serves page, search and space calls through the platform credential",
+  "type": "module",
+  "main": "src/main.ts",
+  "types": "src/main.ts",
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "build:static": "bun scripts/build-static.ts",
+    "typecheck:function": "tsc --noEmit -p tsconfig.function.json"
+  },
+  "dependencies": {
+    "@k9o/extension-runtime": "^1.7.0",
+    "@k9o/extension-manifest": "^1.7.0"
+  },
+  "devDependencies": {
+    "bun-types": "^1.1.0",
+    "typescript": "^5.6.0"
+  }
+}

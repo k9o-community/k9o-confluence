@@ -1,0 +1,295 @@
+openapi: "3.1.0"
+info:
+  title: Confluence Runtime API
+  description: |
+    Runtime API of the Confluence extension. It serves the webhook ingress `POST /confluence`, which records Confluence
+    page, comment and space events in the project's own tables, and operator routes for pages, content search and spaces.
+
+    The gateway verifies the signed token of each webhook delivery before the extension sees it. The operator routes call
+    Confluence Cloud (`api.atlassian.com`) with the Atlassian account an operator connected; the platform attaches the
+    credential and the extension never sees it. A route answers `CONFLUENCE_NOT_CONNECTED` until Confluence is connected.
+  version: "1.0.2"
+  contact:
+    name: Kilimanjaro
+    url: https://kilimanjaro.dev
+
+servers:
+  - url: "https://{orgSlug}.{apiHost}/@{projectSlug}/extensions/confluence/v1"
+    description: Confluence runtime API (project-scoped, v2.5.68 URL grammar)
+    variables:
+      orgSlug:
+        default: "my-org"
+        description: Organisation slug
+      apiHost:
+        default: "api-host"
+        description: The deployment's API host, filled from deployment config by the Console and CLI
+      projectSlug:
+        default: "my-project"
+        description: Project slug (kebab-case; `[a-z][a-z0-9-]{1,62}`)
+
+tags:
+  - name: webhook
+    description: Inbound webhook ingress (signature verified by the gateway)
+  - name: pages
+    description: Pages (Confluence Cloud REST API v2)
+  - name: search
+    description: Content search (CQL, REST API v1)
+  - name: spaces
+    description: Spaces
+
+security:
+  - operatorJwt: []
+
+paths:
+
+  /confluence:
+    post:
+      operationId: webhook_receive
+      summary: Inbound Confluence webhook receiver
+      description: |
+        Receives Confluence webhook deliveries from an Atlassian Connect app. The gateway verifies the signed token
+        (header `Authorization: JWT <token>`, HS256, signed with the app's shared secret) before the extension sees a
+        delivery; a delivery with a bad or expired token never reaches the handler. The token carries `exp` and a `qsh`
+        claim over the method, path and query, and not the body, so a byte-identical redelivery inside `exp` verifies
+        again; the handler is idempotent on the SHA-256 of the body.
+      tags: [webhook]
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: |
+                Confluence webhook payload. The entity is `page`, `comment` or `space`; the event name is read from
+                `webhookEvent`, `eventType` or `event` when present.
+              additionalProperties: true
+      responses:
+        "200":
+          description: |
+            Acknowledged. The body is one of `{ status: "applied", eventId, eventType, tablesWritten }`,
+            `{ status: "duplicate", eventId }` or `{ status: "ignored", reason }`.
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [applied, duplicate, ignored] }
+                  eventId: { type: string }
+                  eventType: { type: string }
+                  tablesWritten: { type: array, items: { type: string } }
+                  reason: { type: string }
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  /pages:
+    get:
+      operationId: pages_list
+      summary: List pages
+      description: Needs the project role PROJECT_EDITOR.
+      tags: [pages]
+      parameters:
+        - { name: spaceId, in: query, schema: { type: string, pattern: "^[0-9]{1,19}$" } }
+        - { name: title, in: query, schema: { type: string, maxLength: 255 } }
+        - { name: status, in: query, schema: { type: string, enum: [current, archived, deleted, trashed] } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 250 } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 2000 } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: pages_create
+      summary: Create a page
+      description: Needs the project role PROJECT_ADMIN.
+      tags: [pages]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [spaceId, title, body]
+              properties:
+                spaceId: { type: string, pattern: "^[0-9]{1,19}$" }
+                title: { type: string, minLength: 1, maxLength: 255 }
+                body: { type: string, maxLength: 2000000 }
+                representation: { type: string, enum: [storage, atlas_doc_format], default: storage }
+                parentId: { type: string, pattern: "^[0-9]{1,19}$" }
+                status: { type: string, enum: [current, draft], default: current }
+      responses:
+        "201": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /pages/{pageId}:
+    parameters:
+      - { name: pageId, in: path, required: true, schema: { type: string, pattern: "^[0-9]{1,19}$" } }
+    get:
+      operationId: pages_get
+      summary: Read a page
+      description: Needs the project role PROJECT_EDITOR. Pass `bodyFormat` to include the body.
+      tags: [pages]
+      parameters:
+        - { name: bodyFormat, in: query, schema: { type: string, enum: [storage, atlas_doc_format] } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+    put:
+      operationId: pages_update
+      summary: Update a page
+      description: |
+        Needs the project role PROJECT_ADMIN. `versionNumber` is the page's current version plus one; a stale number
+        answers `CONFLUENCE_CONFLICT`.
+      tags: [pages]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [title, body, versionNumber]
+              properties:
+                title: { type: string, minLength: 1, maxLength: 255 }
+                body: { type: string, maxLength: 2000000 }
+                versionNumber: { type: integer, minimum: 2 }
+                representation: { type: string, enum: [storage, atlas_doc_format], default: storage }
+                status: { type: string, enum: [current, draft], default: current }
+                message: { type: string, maxLength: 500 }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+    delete:
+      operationId: pages_delete
+      summary: Trash a page
+      description: |
+        Needs the project role PROJECT_ADMIN. Moves a current page to the trash. There is no purge and no draft delete:
+        a request that carries `purge` or `draft` answers 400.
+      tags: [pages]
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  deleted: { type: boolean }
+        default: { $ref: "#/components/responses/Error" }
+
+  /search:
+    get:
+      operationId: content_search
+      summary: Search content with CQL
+      description: Needs the project role PROJECT_EDITOR.
+      tags: [search]
+      parameters:
+        - { name: cql, in: query, required: true, schema: { type: string, minLength: 1, maxLength: 2000 } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 100 } }
+        - { name: start, in: query, schema: { type: integer, minimum: 0, maximum: 100000 } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /spaces:
+    get:
+      operationId: spaces_list
+      summary: List spaces
+      description: Needs the project role PROJECT_EDITOR.
+      tags: [spaces]
+      parameters:
+        - { name: keys, in: query, description: Comma-separated space keys., schema: { type: string } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 250 } }
+        - { name: cursor, in: query, schema: { type: string, maxLength: 2000 } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+    post:
+      operationId: spaces_create
+      summary: Create a space
+      description: Needs the project role PROJECT_ADMIN.
+      tags: [spaces]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, key]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                key: { type: string, pattern: "^~?[A-Za-z0-9][A-Za-z0-9_-]{0,254}$" }
+                description: { type: string, maxLength: 2000 }
+      responses:
+        "201": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /spaces/{spaceId}:
+    get:
+      operationId: spaces_get
+      summary: Read a space
+      description: Needs the project role PROJECT_EDITOR.
+      tags: [spaces]
+      parameters:
+        - { name: spaceId, in: path, required: true, schema: { type: string, pattern: "^[0-9]{1,19}$" } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+
+  /space-keys/{spaceKey}:
+    put:
+      operationId: spaces_update
+      summary: Change a space's name or description
+      description: Needs the project role PROJECT_ADMIN. Give a name, a description or both.
+      tags: [spaces]
+      parameters:
+        - { name: spaceKey, in: path, required: true, schema: { type: string, pattern: "^~?[A-Za-z0-9][A-Za-z0-9_-]{0,254}$" } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, minLength: 1, maxLength: 200 }
+                description: { type: string, maxLength: 2000 }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        default: { $ref: "#/components/responses/Error" }
+
+components:
+  securitySchemes:
+    operatorJwt:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: The operator's session token, verified by the gateway. The route's minimum project role is in its description.
+
+  responses:
+    Json:
+      description: The Confluence Cloud answer, passed through unchanged.
+      content:
+        application/json:
+          schema: { type: object, additionalProperties: true }
+    Error:
+      description: Error
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/K9oErrorEnvelope" }
+
+  schemas:
+    K9oErrorEnvelope:
+      type: object
+      description: |
+        The error envelope: a `code`, a `message` and `details`. Codes: CONFLUENCE_NOT_CONNECTED (409),
+        CONFLUENCE_CREDENTIAL_UNAVAILABLE (503), CONFLUENCE_SITE_AMBIGUOUS (409), CONFLUENCE_SITE_NOT_FOUND (409),
+        CONFLUENCE_INVALID_REQUEST (400), CONFLUENCE_NOT_FOUND (404), CONFLUENCE_FORBIDDEN (403), CONFLUENCE_CONFLICT (409),
+        CONFLUENCE_RATE_LIMITED (429, `details.retryAfterSeconds` when Atlassian sent Retry-After), CONFLUENCE_UPSTREAM_ERROR (502).
+      required: [code, message]
+      properties:
+        code: { type: string }
+        message: { type: string }
+        details:
+          type: object
+          additionalProperties: true
